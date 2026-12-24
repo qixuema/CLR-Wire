@@ -12,7 +12,7 @@ dependencies:
   - numpy>=1.16.5
   - matplotlib>=3.0.3
   - scikit-learn
-  - scikit-image>=0.14.1
+  - scikit-image==0.24.0
   - scipy==1.11.1 # scipy 1.12.0 will cause FID computation to fail (sqrtm will produce complex matrix)
 # deep learning 
   - pytorch::pytorch-cuda=12.4
@@ -25,8 +25,8 @@ dependencies:
   - pyyaml>=3.13
   - pip:
     - einops
-    - timm
-    - diffusers
+    - timm==1.0.15
+    - diffusers==0.32.2
     - accelerate
     - beartype
     - ema_pytorch
