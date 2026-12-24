@@ -1,0 +1,36 @@
+DATA:
+  gen_path: outputs/flow_pc
+  point_num: 4096
+MODEL:
+  in_channels: 16
+  hidden_size: 1024
+  depth: 24
+  num_early_layers: 4
+  num_heads: 16
+  mlp_ratio: 3.0
+  learn_sigma: false
+  latent_num: 64
+  condition_on_points: true
+  condition_on_img: false
+  point_encoder_type: vecset
+  time_embedding_scale: 1000.0
+  POINT_ENCODER:
+    num_latents: 512
+    dim: 512
+    heads: 8
+    self_depth: 0
+    cross_depth: 1
+    use_normals: true
+    query_mode: fps
+  checkpoint_folder: checkpoints/pc_cond
+  checkpoint_file_name: best.pt
+CURVE_VAE_CONFIG: src/configs/pc_cond/curve_vae.yaml
+WIREFRAME_VAE_CONFIG: src/configs/pc_cond/wireframe_vae.yaml
+SAMPLING:
+  mode: ODE
+  sampling_method: euler
+  num_sampling_steps: 8
+  batch_size: 1
+  iter_num: 1
+  cfg_scale: 2.0
+  shift: 1.0

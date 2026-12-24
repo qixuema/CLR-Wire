@@ -1,0 +1,4 @@
+inherit_from: src/configs/train_wireframe_vae.yaml
+MODEL:
+  checkpoint_folder: checkpoints/pc_cond
+  checkpoint_file_name: wireframe_vae.pt
