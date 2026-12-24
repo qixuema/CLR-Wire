@@ -106,7 +106,7 @@ def add_gaussian_noise(points, noise_level=0.01):
     noisy_points = points + noise
     return noisy_points
 
-def transform_point_cloud(pc, R=None, S=None, t=None, add_gaussian=False, noise_level=0.01):
+def transform_point_cloud(pc, R=None, S=None, t=None, add_gaussian=False, noise_level=0.01, clip=0.99):
     
     transformed_points = pc[:, :3]
     transformed_normals = pc[:,3:6]
@@ -127,7 +127,7 @@ def transform_point_cloud(pc, R=None, S=None, t=None, add_gaussian=False, noise_
         transformed_points = add_gaussian_noise(transformed_points, noise_level)
         transformed_normals = add_gaussian_noise(transformed_normals, noise_level)
     
-    transformed_points = np.clip(transformed_points, -0.99, 0.99)
+    transformed_points = np.clip(transformed_points, -clip, clip)
     
     transformed_normals = transformed_normals / np.linalg.norm(transformed_normals, axis=1, keepdims=True)
 

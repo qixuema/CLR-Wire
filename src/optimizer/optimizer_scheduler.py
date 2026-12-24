@@ -14,25 +14,28 @@ from src.utils.helpers import exists
 ConstantLRScheduler = partial(LambdaLR, lr_lambda = lambda step: 1.)
 
 def _get_cosine_schedule_with_warmup_lr_lambda(
-    current_step: int, *, num_warmup_steps: int, num_training_steps: int, num_cycles: float
+    current_step: int, *, num_warmup_steps: int, num_training_steps: int, num_cycles: float,
+    start_step: int = 0, peak_ratio: float = 1.
 ):
-    
+    # LambdaLR restores the absolute step and base learning rates from the
+    # checkpoint. Offset only the schedule, keeping Adam and EMA on global time.
+    current_step = max(0, current_step - start_step)
+    num_training_steps -= start_step
     if num_warmup_steps is None:
         num_warmup_steps = int(num_training_steps * 0.1)
     
     if current_step < num_warmup_steps:
-        return float(current_step) / float(max(1, num_warmup_steps)) * (1 - 0.01) + 0.01
+        return float(current_step) / float(max(1, num_warmup_steps)) * (peak_ratio - 0.01) + 0.01
     progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-    return max(0.0, 0.5 * (1 - 0.01) * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress))) + 0.01
+    return max(0.0, 0.5 * (peak_ratio - 0.01) * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress))) + 0.01
 
 
 def get_cosine_schedule_with_warmup(
-    optimizer: Optimizer, num_train_steps: int, num_warmup_steps: int = None, num_cycles: float = 0.5, last_epoch: int = -1
+    optimizer: Optimizer, num_train_steps: int, num_warmup_steps: int = None, num_cycles: float = 0.5,
+    last_epoch: int = -1, start_step: int = 0, peak_ratio: float = 1.
 ):
     """
-    Create a schedule with a learning rate that decreases following the values of the cosine function between the
-    initial lr set in the optimizer to 0, after a warmup period during which it increases linearly between 0 and the
-    initial lr set in the optimizer.
+    Linearly warm up from 1% of the base LR, then cosine decay back to 1%.
 
     Args:
         optimizer ([`~torch.optim.Optimizer`]):
@@ -46,13 +49,21 @@ def get_cosine_schedule_with_warmup(
             following a half-cosine).
         last_epoch (`int`, *optional*, defaults to -1):
             The index of the last epoch when resuming training.
+        start_step: Absolute optimizer step at the start of this schedule.
+        peak_ratio: Peak LR divided by the optimizer's original base LR.
 
     Return:
         `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
     """
 
+    if not 0 <= start_step < num_train_steps or not 0.01 <= peak_ratio <= 1.0:
+        raise ValueError('Invalid cosine schedule start or peak ratio')
+    if num_warmup_steps is not None and not 0 <= num_warmup_steps < num_train_steps - start_step:
+        raise ValueError('Warmup must fit within the training schedule')
     lr_lambda = partial(
         _get_cosine_schedule_with_warmup_lr_lambda,
+        start_step=start_step,
+        peak_ratio=peak_ratio,
         num_warmup_steps=num_warmup_steps,
         num_training_steps=num_train_steps,
         num_cycles=num_cycles,

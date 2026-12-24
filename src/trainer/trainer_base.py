@@ -1,3 +1,7 @@
+import os
+import time
+from uuid import uuid4
+from zipfile import is_zipfile
 from typing import Callable
 from pathlib import Path
 from functools import partial
@@ -15,10 +19,7 @@ from accelerate.utils import DistributedDataParallelKwargs
 
 from ema_pytorch import EMA
 
-from pytorch_custom_utils import (
-    get_adam_optimizer,
-    add_wandb_tracker_contextmanager
-)
+from pytorch_custom_utils import get_adam_optimizer
 
 from src.utils.helpers import (
     cycle,
@@ -36,7 +37,29 @@ DEFAULT_DDP_KWARGS = DistributedDataParallelKwargs(
     find_unused_parameters = False
 )
 
-@add_wandb_tracker_contextmanager()
+
+def save_checkpoint(data, path: Path):
+    """Publish only finished checkpoints, retrying transient storage errors."""
+    for attempt in range(3):
+        temp = path.with_name(f'.{path.name}.{uuid4().hex}.tmp')
+        try:
+            with temp.open('xb') as stream:
+                torch.save(data, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if not is_zipfile(temp):
+                raise OSError(f'Incomplete checkpoint archive: {temp}')
+            temp.replace(path)
+            return
+        except (OSError, RuntimeError) as exc:
+            temp.unlink(missing_ok=True)
+            if attempt == 2:
+                raise
+            delay = 5 * (attempt + 1)
+            print(f'Checkpoint write failed for {path} ({exc}), retrying in {delay}s', flush=True)
+            time.sleep(delay)
+
+
 class BaseTrainer(Module):
     @beartype
     def __init__(
@@ -51,6 +74,8 @@ class BaseTrainer(Module):
         batch_size = 16,
         checkpoint_folder: str = './checkpoints',
         checkpoint_every_step: int = 1000,
+        checkpoint_unit_steps: Optional[int] = None,
+        checkpoint_by_step: bool = False,
         checkpoint_file_name: str = 'model.pt',
         ema_update_every = 10,
         ema_decay = 0.995,
@@ -72,6 +97,8 @@ class BaseTrainer(Module):
         collate_fn: Optional[Callable] = None,
         val_every_step: int = 1000,
         val_num_batches: int = 10,
+        validation_fn: Optional[Callable] = None,
+        validate_boundaries: bool = False,
         **kwargs  
     ):
         super().__init__()
@@ -116,19 +143,19 @@ class BaseTrainer(Module):
             pin_memory = True, 
             num_workers=num_workers,
             collate_fn=collate_fn,
-            prefetch_factor=2,
-            persistent_workers=True,
+            prefetch_factor=2 if num_workers else None,
+            persistent_workers=num_workers > 0,
         )
 
         self.train_dl = self.accelerator.prepare(self.train_dl)
         self.train_dl_iter = cycle(self.train_dl)
 
 
-        self.should_validate = exists(val_dataset)
-
-        if self.should_validate and self.is_main:
-            self.val_every_step = val_every_step
-            # self.val_every_step = 20
+        self.validation_fn = validation_fn
+        self.validate_boundaries = validate_boundaries
+        self.should_validate = exists(val_dataset) or exists(validation_fn)
+        self.val_every_step = val_every_step
+        if exists(val_dataset) and self.is_main and validation_fn is None:
             self.val_num_batches = val_num_batches
             self.val_dl = DataLoader(
                 val_dataset, 
@@ -138,8 +165,8 @@ class BaseTrainer(Module):
                 drop_last=True,
                 num_workers=num_workers,
                 collate_fn=collate_fn,
-                prefetch_factor=4,
-                persistent_workers=True,
+                prefetch_factor=4 if num_workers else None,
+                persistent_workers=num_workers > 0,
             )
             # self.val_dl = self.accelerator.prepare(self.val_dl)
             self.val_dl_iter = cycle(self.val_dl)
@@ -184,6 +211,8 @@ class BaseTrainer(Module):
             self.ema.to(self.device)
         
         self.checkpoint_every_step = checkpoint_every_step
+        self.checkpoint_unit_steps = checkpoint_unit_steps or checkpoint_every_step
+        self.checkpoint_by_step = checkpoint_by_step
         self.checkpoint_folder = Path(checkpoint_folder)
         self.checkpoint_folder.mkdir(exist_ok = True, parents = True)
 
@@ -245,19 +274,16 @@ class BaseTrainer(Module):
             scaler = self.accelerator.scaler.state_dict() if exists(self.accelerator.scaler) else None,
         )
 
-        torch.save(data, str(self.checkpoint_folder / f'model-{milestone}.pt'))
+        save_checkpoint(data, self.checkpoint_folder / f'model-{milestone}.pt')
 
     def load(self, file_name: str, from_start=False):
-        accelerator = self.accelerator
-        device = accelerator.device
-
-        pkg = torch.load(str(self.checkpoint_folder / file_name), map_location=device)
+        pkg = torch.load(str(self.checkpoint_folder / file_name), map_location='cpu', weights_only=True, mmap=True)
 
         model = self.accelerator.unwrap_model(self.model)
         model.load_state_dict(pkg['model'], strict=True)
 
         if not from_start:
-            self.step.copy_(pkg['step'])
+            self.step.fill_(int(pkg['step']))
             self.optimizer.load_state_dict(pkg['optimizer'])
         
         if self.accelerator.is_main_process:
@@ -307,16 +333,43 @@ class BaseTrainer(Module):
         if total_norm is not None:
             log_data["total_norm"] = total_norm if exists(total_norm) else 0.0
         
-        if not self.use_wandb_tracking:
-            log_str = f"{step} | " + " | ".join(f"{k}: {fmt(v)}" for k,v in log_data.items())
-            print(log_str)
-        else:
+        log_str = f"{step} | " + " | ".join(
+            f"{k}: {v:.6g}" if k == 'cur_lr' else f"{k}: {fmt(v)}" for k,v in log_data.items())
+        print(log_str, flush=True)
+        if self.use_wandb_tracking:
             self.log(**log_data)
     
     
+    @torch.no_grad()
+    def validate(self):
+        self.ema.eval()
+        if self.validation_fn is not None:
+            return self.validation_fn(self)
+        total = 0.
+        batches = self.val_num_batches * self.grad_accum_every
+        for _ in range(batches):
+            with self.accelerator.autocast():
+                batch = self.next_data_to_forward_kwargs(self.val_dl_iter)
+                if isinstance(batch, dict):
+                    batch = {k: v.to(self.device) for k, v in batch.items()}
+                else:
+                    batch = batch.to(self.device)
+                loss, _ = self.train_step(batch, is_train=False)
+                total += loss / batches
+        return total
+
+    def log_validation(self, step):
+        loss = self.validate()
+        self.print(get_current_time() + f' {step} | val_loss: {loss:.8g}')
+        self.log(val_loss=loss)
+
     def train(self):
 
         step = self.step.item()
+        if self.should_validate and self.validate_boundaries:
+            if self.is_main:
+                self.log_validation(step)
+            self.wait()
 
         while step < self.num_train_steps:
                 
@@ -329,22 +382,23 @@ class BaseTrainer(Module):
                 forward_kwargs = self.next_data_to_forward_kwargs(self.train_dl_iter)
 
                 # with torch.autograd.detect_anomaly():
-                with self.accelerator.autocast(), maybe_no_sync():
-
-                    loss, loss_dict = self.train_step(forward_kwargs)
-                
-                    loss = loss / self.grad_accum_every
-                    total_loss += loss.item()
-                
-                self.accelerator.backward(loss)
+                with maybe_no_sync():
+                    with self.accelerator.autocast():
+                        loss, loss_dict = self.train_step(forward_kwargs)
+                        loss = loss / self.grad_accum_every
+                        total_loss += loss.item()
+                    self.accelerator.backward(loss)
             
-            if self.is_main and divisible_by(step, self.log_every_step):
-                cur_lr = get_lr(self.optimizer.optimizer)
-                total_norm = self.optimizer.total_norm
-                                                        
-                self.log_loss(total_loss, loss_dict, cur_lr, total_norm, step)
-                    
+            cur_lr = get_lr(self.optimizer.optimizer)
             self.optimizer.step()
+            if divisible_by(step, self.log_every_step):
+                if self.use_wandb_tracking and self.accelerator.num_processes > 1:
+                    values = [total_loss, *loss_dict.values()]
+                    metrics = torch.stack([torch.as_tensor(v, device=self.device).detach().float() for v in values])
+                    means = self.accelerator.reduce(metrics, reduction="mean").tolist()
+                    total_loss, loss_dict = means[0], dict(zip(loss_dict, means[1:]))
+                if self.is_main:
+                    self.log_loss(total_loss, loss_dict, cur_lr, self.optimizer.total_norm, step)
             self.optimizer.zero_grad()
             
             step += 1
@@ -358,35 +412,20 @@ class BaseTrainer(Module):
             self.wait()
 
 
-            if self.is_main and self.should_validate and divisible_by(step, self.val_every_step):
-
-                total_val_loss = 0.
-                self.ema.eval()
-
-                num_val_batches = self.val_num_batches * self.grad_accum_every
-
-                for _ in range(num_val_batches):
-                    with self.accelerator.autocast(), torch.no_grad():
-
-                        forward_kwargs = self.next_data_to_forward_kwargs(self.val_dl_iter)
-                        if isinstance(forward_kwargs, dict):
-                            forward_kwargs = {k: v.to(self.device) for k, v in forward_kwargs.items()}
-                        else:
-                            forward_kwargs = forward_kwargs.to(self.device)
-
-                        loss, loss_dict = self.train_step(forward_kwargs, is_train=False)
-
-                        total_val_loss += (loss / num_val_batches)
-
-                self.print(get_current_time() + f' valid loss: {total_val_loss:.3e}')    
-
-                self.log(val_loss = total_val_loss)
+            if self.is_main and self.should_validate and (
+                divisible_by(step, self.val_every_step) or
+                (self.validate_boundaries and step == self.num_train_steps)
+            ):
+                self.log_validation(step)
 
             self.wait()
 
-            if self.is_main and (divisible_by(step, self.checkpoint_every_step) or step == self.num_train_steps - 1):
-                checkpoint_num = step // self.checkpoint_every_step 
-                milestone = str(checkpoint_num).zfill(2)
+            periodic = divisible_by(step, self.checkpoint_every_step)
+            if self.is_main and (periodic or step == self.num_train_steps):
+                if self.checkpoint_by_step or not periodic:
+                    milestone = f'step-{step}'
+                else:
+                    milestone = str(step // self.checkpoint_unit_steps).zfill(2)
                 self.save(milestone)
 
                 self.print(get_current_time() + f' checkpoint saved at {self.checkpoint_folder / f"model-{milestone}.pt"}')
@@ -403,11 +442,10 @@ class BaseTrainer(Module):
     
     def forward(self, project: str, run: str | None = None, hps: dict | None = None):
         if self.is_main and self.use_wandb_tracking:
-            print('using wandb tracking')
-            
-            with self.wandb_tracking(project=project, run=run, hps=hps):
-                self.train()
-        else:
-            print('not using wandb tracking')
-            
-            self.train()
+            self.accelerator.init_trackers(
+                project, config=hps, init_kwargs={"wandb": {"name": run} if run else {}}
+            )
+            tracker = self.accelerator.get_tracker("wandb", unwrap=True)
+            print(f'W&B run: {tracker.url or tracker.id}', flush=True)
+        self.wait()
+        self.train()

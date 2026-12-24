@@ -60,6 +60,19 @@ To sample the wireframe, download the checkpoint from [google drive](https://dri
 
       python sample.py
 
+### Point-conditioned sampling
+
+The point encoder runs once per input. Each run saves its input as `condition.npy`
+under `outputs/flow_pc/`. If a prediction fails the shared-vertex variance check
+(threshold 0.001 per axis) or produces no curves, the sampler draws fresh Flow
+noise for that prediction and reuses the same point tokens. Each requested
+output gets up to three retries by default. The first valid result is saved
+once in `npy/` and `png/`. Exhausted outputs are logged and skipped.
+
+Set `--max-retries 0` for one attempt, or use `SAMPLING.max_retries` in the
+point-conditioned configuration. The command-line option takes precedence.
+Unconditional sampling keeps its original single attempt per output.
+
 ## :notebook_with_decorative_cover: Citation
 
 If you find our work useful for your research, please consider citing the following papers :)

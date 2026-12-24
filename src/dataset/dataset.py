@@ -3,6 +3,7 @@ from torch.utils.data import Dataset
 import numpy as np
 from einops import rearrange
 import json
+import os
 from pathlib import Path
 import random
 
@@ -11,10 +12,15 @@ from src.utils.helpers import (
     get_or_create_file_list_json,
 )
 from src.utils.geometry import normalize_curves
+from src.dataset.mesh import paired_mesh_path, sample_mesh
 from src.dataset.dataset_fn import (
     scale_and_jitter_pc, scale_and_jitter_wireframe_set, curve_yz_scale,
     random_viewpoint, hidden_point_removal,
     aug_pc_by_idx, gaussian_smooth_curve, compute_diffs,
+    transform_point_cloud,
+)
+from src.utils.numpy_tools import (
+    rotation_matrix_x, rotation_matrix_y, rotation_matrix_z
 )
 
 class LatentDataset(Dataset):
@@ -167,6 +173,7 @@ class WireframeDataset(Dataset):
         sample: bool = False,
         max_num_lines: int = 128,
         is_curve_latent: bool = True,
+        flow_augmentation: bool = False,
     ):
         super().__init__()
         self.transform = transform
@@ -176,7 +183,10 @@ class WireframeDataset(Dataset):
         self.max_num_lines = max_num_lines
         self.is_curve_latent = is_curve_latent
         
-        if self.sample:
+        self.flow_augmentation = flow_augmentation and is_train and not sample
+        if self.flow_augmentation and is_curve_latent:
+            raise ValueError('Flow augmentation needs raw curve points before normalization')
+        if self.sample or not self.is_train or self.flow_augmentation:
             self.transform = None
         
         self.data = self._load_data(dataset_file_path)
@@ -199,20 +209,21 @@ class WireframeDataset(Dataset):
         idx = idx % len(self.data)
         sample_path = self.data[idx]
 
-        sample = np.load(sample_path)
-        adjs = sample['adjs']
-        vertices = sample['vertices']
-        
+        with np.load(sample_path) as sample:
+            adjs = sample['adjs']
+            vertices = sample['vertices'].astype(np.float32)
+            if self.is_curve_latent:
+                feature = rearrange(sample['zs'], 'n h (block w) -> n (block h w)', block=2, w=3)
+            else:
+                edge_points = sample['edge_points'].astype(np.float32)
+                if self.flow_augmentation:
+                    vertices, edge_points = transform_wireframe(vertices, edge_points, *random_similarity())
+                norm_curves = normalize_curves(edge_points)
+                feature = rearrange(norm_curves, 'b n c -> b (n c)')
+
+        segments = vertices[adjs]
         num_lines = adjs.shape[0]
         diffs = compute_diffs(adjs)
-        segments = vertices[adjs]
-
-        if self.is_curve_latent:
-            feature = rearrange(sample['zs'], 'n h (block w) -> n (block h w)', block=2, w=3)
-        else:
-            norm_curves = normalize_curves(sample['edge_points'])
-            feature = rearrange(norm_curves, 'b n c -> b (n c)')
-
 
         if self.transform is not None:
             segments = self.transform(segments)        
@@ -334,3 +345,172 @@ class WireframeNormDataset(Dataset):
         }        
 
         return sample
+
+def random_similarity(interval=(0.85, 1.15), jitter=0.1, rot_axis_aligned=True):
+    """One random rotation+scale+translation, to be shared by a wireframe and its cloud.
+
+    Point-conditioned training only works if the condition and the target move
+    together. The released code achieved that by baking 8 discrete augmentations
+    into the latent cache and replaying the matching index on the cloud; encoding
+    online lets us draw a continuous transform instead, but it now has to be
+    applied to both tensors from one draw.
+    """
+    if rot_axis_aligned:
+        # Keep the CAD up axis fixed and jitter only the in-plane angle.
+        base = np.random.randint(4) * 90.0
+        R = rotation_matrix_z(base + np.random.uniform(-10.0, 10.0))
+    else:
+        angles = np.random.rand(3) * 360.0
+        R = rotation_matrix_x(angles[0]) @ rotation_matrix_y(angles[1]) @ rotation_matrix_z(angles[2])
+
+    if np.random.rand() < 0.5:
+        R = np.diag([-1.0, 1.0, 1.0]) @ R
+
+    S = np.diag(np.random.rand(3) * (interval[1] - interval[0]) + interval[0])
+    t = (np.random.rand(3) * 2 - 1) * jitter
+    return R, S, t
+
+
+def apply_similarity_points(pts, R, S, t, clip=0.999):
+    out = pts @ R.T @ S.T + t
+    return np.clip(out, -clip, clip)
+
+
+def transform_wireframe(vertices, edge_points, R, S, t):
+    """Transform endpoints and full curves in world coordinates before normalization."""
+    vertices = apply_similarity_points(vertices, R, S, t)
+    flat = apply_similarity_points(edge_points.reshape(-1, 3), R, S, t)
+    return vertices, flat.reshape(edge_points.shape)
+
+
+class WireframePCDataset(Dataset):
+    """Raw wireframes + oriented points sampled from the matching mesh on each draw.
+
+    Use mesh_dir for online sampling or pc_dir for legacy precomputed clouds.
+
+    Yields the inputs both VAE encoders need (`xs`, `flag_diffs`) rather than a
+    precomputed latent, plus the conditioning cloud. The wireframe is augmented
+    in world space *before* the curves are normalized, because per-curve
+    normalization is not invariant to a global rotation - normalizing first and
+    rotating after would silently decouple the curve shapes from the segments.
+    """
+
+    def __init__(
+        self,
+        wireframe_dir: str = None,
+        pc_dir: str = None,
+        file_list: str = None,
+        is_train: bool = True,
+        replication: int = 1,
+        max_num_lines: int = 128,
+        point_num: int = 4096,
+        augment: bool = True,
+        use_partial_pc: bool = False,
+        pc_noise_level: float = 0.01,
+        sample: bool = False,
+        mesh_dir: str = None,
+        mesh_relative_to: str = None,
+    ):
+        super().__init__()
+        if (mesh_dir is None) == (pc_dir is None):
+            raise ValueError('Specify exactly one of mesh_dir or pc_dir')
+        if point_num <= 0:
+            raise ValueError('point_num must be positive')
+        self.wireframe_dir = wireframe_dir
+        self.pc_dir = pc_dir
+        self.mesh_dir = mesh_dir
+        self.mesh_relative_to = mesh_relative_to
+        self.is_train = is_train
+        self.replica = replication
+        self.max_num_lines = max_num_lines
+        self.point_num = point_num
+        self.augment = augment and is_train
+        self.use_partial_pc = use_partial_pc
+        self.pc_noise_level = pc_noise_level
+        self.sample = sample
+
+        if file_list is not None:
+            with open(file_list, 'r') as f:
+                paths = json.load(f)
+        else:
+            paths = get_file_list_with_extension(wireframe_dir, '.npz')
+            paths = sorted(paths if isinstance(paths, list) else list(paths))
+
+        source, ext = (mesh_dir, '.npz') if mesh_dir is not None else (pc_dir, '.npy')
+        if mesh_relative_to is not None:
+            # This manifest already contains only checked pairs. A missing
+            # file on read must fail loudly instead of changing the split.
+            if not mesh_relative_to or mesh_dir is None or file_list is None:
+                raise ValueError('mesh_relative_to requires mesh_dir and a paired file_list')
+            self.data = paths
+        else:
+            # Flat mesh/cloud directories may contain only a subset.
+            with os.scandir(source) as entries:
+                available = {e.name.removesuffix(ext) for e in entries if e.name.endswith(ext) and e.is_file()}
+            self.data = [p for p in paths if get_filename_wo_ext(p) in available]
+        if not self.data:
+            raise ValueError(f'No paired wireframes found for {source}')
+        dropped = len(paths) - len(self.data)
+        kind = 'mesh' if mesh_dir is not None else 'pc'
+        print(f'load {len(self.data)} wireframe/{kind} pairs'
+              + (f' ({dropped} wireframes had no {kind})' if dropped else ''))
+
+    def __len__(self):
+        return int(len(self.data) * self.replica) if self.is_train else len(self.data)
+
+    def __getitem__(self, idx):
+        idx = idx % len(self.data)
+        path = self.data[idx]
+        uid = get_filename_wo_ext(path)
+
+        with np.load(path, allow_pickle=False) as sample:
+            vertices = sample['vertices'].astype(np.float32)
+            adjs = sample['adjs'].astype(np.int64)
+            edge_points = sample['edge_points'].astype(np.float32)
+        if self.mesh_dir is not None:
+            count = self.point_num * (2 if self.use_partial_pc else 1)
+            pc = sample_mesh(paired_mesh_path(path, self.mesh_dir, self.mesh_relative_to), count)
+        else:
+            pc = np.load(os.path.join(self.pc_dir, f'{uid}.npy')).astype(np.float32)
+
+        # ---- one transform, both tensors
+        if self.augment:
+            R, S, t = random_similarity()
+            vertices, edge_points = transform_wireframe(vertices, edge_points, R, S, t)
+            pc = transform_point_cloud(pc, R, S, t, add_gaussian=True,
+                                       noise_level=self.pc_noise_level,
+                                       clip=0.999 if self.mesh_dir is not None else 0.99)
+
+        # ---- cloud: optional self-occlusion, then fixed-size subsample
+        if self.use_partial_pc and len(pc) >= 2 * self.point_num:
+            if len(pc) > 2 * self.point_num:
+                pc = pc[np.random.choice(len(pc), 2 * self.point_num, replace=False)]
+            keep = hidden_point_removal(pc[:, :3], random_viewpoint(), only_return_indices=True)
+            if len(keep) >= 16:
+                pc = pc[keep]
+        if len(pc) != self.point_num:
+            pc = pc[np.random.choice(len(pc), self.point_num, replace=len(pc) < self.point_num)]
+
+        # ---- wireframe -> encoder inputs (augmentation already applied)
+        num_lines = adjs.shape[0]
+        diffs = compute_diffs(adjs)
+        segments = rearrange(vertices[adjs], 'n v c -> n (v c)')
+        norm_curves = rearrange(normalize_curves(edge_points), 'b n c -> b (n c)')
+        xs = np.concatenate([segments, norm_curves], axis=1)
+
+        pad = self.max_num_lines - num_lines
+        xs = np.pad(xs, ((0, pad), (0, 0)), mode='constant', constant_values=0)
+        diffs = np.pad(diffs, ((0, pad), (0, 0)), mode='constant', constant_values=0)
+
+        valid_flag = np.ones(self.max_num_lines, dtype=np.int8)[:, np.newaxis]
+        valid_flag[num_lines:] = 0
+        flag_diffs = np.concatenate([valid_flag, diffs], axis=-1)
+
+        out = {
+            'xs': torch.from_numpy(xs).to(torch.float32),
+            'flag_diffs': torch.from_numpy(flag_diffs).to(torch.long),
+            'context': torch.from_numpy(pc).to(torch.float32),
+        }
+        if self.sample:
+            out['uid'] = uid
+        return out

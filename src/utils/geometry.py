@@ -1,7 +1,11 @@
-import torch
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 import numpy as np
-import torch.nn.functional as F
 from einops import repeat
+
+if TYPE_CHECKING:
+    import torch
 
 START_END = np.array(
     [[0.0, 0.0, 0.0], 
@@ -35,7 +39,10 @@ def point_seq_tangent(point_seq: torch.Tensor, eps: float = 1e-12) -> torch.Tens
         tangent = np.concatenate([tangent, last_tangent], axis=-2)
         norm = np.linalg.norm(tangent, axis=-1, keepdims=True)
         tangent = tangent / (norm + eps)
-    elif isinstance(tangent, torch.Tensor):
+    else:
+        import torch
+        import torch.nn.functional as F
+
         tangent = torch.cat([tangent, last_tangent], dim=-2)
         tangent = F.normalize(tangent, dim=-1, eps=eps)
 

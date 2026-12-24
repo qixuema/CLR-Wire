@@ -6,6 +6,7 @@ def create_transport(
     loss_weight=None,
     train_eps=None,
     sample_eps=None,
+    time_sampling='uniform',
     # max_num_lines=256,
 ):
     """function for creating Transport object
@@ -18,6 +19,7 @@ def create_transport(
     - likelihood_weighted: weight loss by likelihood weight
     - train_eps: small epsilon for avoiding instability during training
     - sample_eps: small epsilon for avoiding instability during sampling
+    - time_sampling: distribution of training and validation times
     """
 
     if prediction == "noise":
@@ -60,6 +62,7 @@ def create_transport(
         loss_type=loss_type,
         train_eps=train_eps,
         sample_eps=sample_eps,
+        time_sampling=time_sampling,
         # max_num_lines = max_num_lines,
     )
     

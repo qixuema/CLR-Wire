@@ -1,3 +1,4 @@
+import torch
 from beartype import beartype
 from typing import Callable, Optional
 from src.trainer.trainer_base import BaseTrainer
@@ -40,6 +41,8 @@ class Trainer(BaseTrainer):
         loss_weight = None,
         train_eps: float = 0.0,
         sample_eps: float = 0.0,
+        time_sampling: str = 'uniform',
+        latent_encoder = None,
         **kwargs
     ):
         super().__init__(
@@ -77,13 +80,29 @@ class Trainer(BaseTrainer):
             loss_weight,
             train_eps,
             sample_eps,
-        )  # default: velocity; 
+            time_sampling=time_sampling,
+        )  # default: velocity;
+
+        # Frozen CurveVAE+WireframeVAE encoders. When present the batch carries
+        # raw wireframes instead of cached latents and `zs` is produced here.
+        self.latent_encoder = latent_encoder
+        if self.latent_encoder is not None:
+            self.latent_encoder = self.latent_encoder.to(self.device)
+            self.latent_encoder.eval()
 
     def train_step(self, forward_kwargs, is_train=True):
 
         model_kwargs = dict(context=forward_kwargs['context'] if 'context' in forward_kwargs else None)
-        x1 = forward_kwargs['zs']
-    
+
+        if self.latent_encoder is not None:
+            with torch.no_grad():
+                x1 = self.latent_encoder(
+                    xs=forward_kwargs['xs'],
+                    flag_diffs=forward_kwargs['flag_diffs'],
+                )
+        else:
+            x1 = forward_kwargs['zs']
+
         if is_train:
             res = self.transport.training_losses(self.model, x1, model_kwargs)
         else:

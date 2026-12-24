@@ -46,6 +46,7 @@ class Transport:
         loss_type,
         train_eps,
         sample_eps,
+        time_sampling='uniform',
     ):
         path_options = {
             PathType.LINEAR: path.ICPlan,
@@ -58,6 +59,13 @@ class Transport:
         self.path_sampler = path_options[path_type]()
         self.train_eps = train_eps
         self.sample_eps = sample_eps
+        if time_sampling not in ('uniform', 'sigma_logit_normal'):
+            raise ValueError(f'Unknown training time distribution: {time_sampling}')
+        if time_sampling == 'sigma_logit_normal' and (
+            path_type != PathType.LINEAR or model_type != ModelType.VELOCITY
+        ):
+            raise ValueError('sigma_logit_normal requires linear velocity prediction')
+        self.time_sampling = time_sampling
 
     def prior_logp(self, z):
         '''
@@ -95,7 +103,7 @@ class Transport:
             t1 = 1 - eps if (not sde or last_step_size == 0) else 1 - last_step_size
         
         if reverse:
-            t0, t1 = 1 - t0, 1 - t1
+            t0, t1 = t1, t0
 
         return t0, t1
 
@@ -105,6 +113,14 @@ class Transport:
             x1 - data point; [batch, *dim]
         """
         
+        if self.time_sampling == 'sigma_logit_normal':
+            # Draw one noise fraction per example and share it across tokens.
+            # The data fraction is t = 1 - sigma.
+            x1 = x1.float()
+            x0 = th.randn(x1.shape, device=x1.device, dtype=th.float32)
+            z = 1 + th.randn(len(x1), device=x1.device, dtype=th.float32)
+            return 1 - z.sigmoid(), x0, x1
+
         x0 = th.randn_like(x1)
         t0, t1 = self.check_interval(self.train_eps, self.sample_eps)
         t = th.rand((x1.shape[0],)) * (t1 - t0) + t0
@@ -345,6 +361,7 @@ class Sampler:
         atol=1e-6,
         rtol=1e-3,
         reverse=False,
+        shift=1.0,
     ):
         """returns a sampling function with given ODE settings
         Args:
@@ -355,12 +372,8 @@ class Sampler:
         - atol: absolute error tolerance for the solver
         - rtol: relative error tolerance for the solver
         - reverse: whether solving the ODE in reverse (data to noise); default to False
+        - shift: noise-fraction shift for the integration grid (1 gives uniform times)
         """
-        if reverse:
-            drift = lambda x, t, model, **kwargs: self.drift(x, th.ones_like(t) * (1 - t), model, **kwargs)
-        else:
-            drift = self.drift
-
         t0, t1 = self.transport.check_interval(
             self.transport.train_eps,
             self.transport.sample_eps,
@@ -370,14 +383,16 @@ class Sampler:
             last_step_size=0.0,
         )
 
+        # torchdiffeq handles descending grids, including the sign of dt.
         _ode = ode(
-            drift=drift,
+            drift=self.drift,
             t0=t0,
             t1=t1,
             sampler_type=sampling_method,
             num_steps=num_steps,
             atol=atol,
             rtol=rtol,
+            shift=shift,
         )
         
         return _ode.sample

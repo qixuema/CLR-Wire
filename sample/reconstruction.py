@@ -64,9 +64,9 @@ def recon_and_save_wireframe_from_logits(
     logger: logging.Logger = None,
     threshold: float = 1e-4,
     **kwargs,
-) -> None:
+) -> Dict[str, bool]:
     """
-    Reconstruct and save wireframes from decoder output.
+    Return successful filenames only, omitting rejected or empty reconstructions.
     """
 
     pred_cls_logits = pred_logits['cls'].detach().cpu().numpy()
@@ -100,7 +100,7 @@ def recon_and_save_wireframe_from_logits(
         pred_segments_i = pred_segments[i][:num_curves_i]
         
         if use_adj_refine_segment:
-            updated_preds, success = refine_segment_coords_by_adj(
+            updated_preds, _ = refine_segment_coords_by_adj(
                 adj_i, pred_segments_i, check_var=check_valid, threshold=threshold,
             )
         else:
@@ -121,10 +121,11 @@ def recon_and_save_wireframe_from_logits(
                 
             else:
                 logger.warning(f"No curves to save for UID {filename}.")
+                continue
 
 
         logger.info(f"Saved {filename}")
         
-        results[filename] = success
+        results[filename] = True
     
     return results

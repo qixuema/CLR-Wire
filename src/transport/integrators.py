@@ -1,3 +1,5 @@
+import math
+
 import torch as th
 from torchdiffeq import odeint
 
@@ -71,7 +73,11 @@ class sde:
         return samples
 
 class ode:
-    """ODE solver class"""
+    """Fixed-grid methods count updates. Adaptive methods count output times."""
+    fixed_grid_methods = {
+        'euler', 'midpoint', 'heun2', 'heun3', 'rk4',
+        'explicit_adams', 'implicit_adams', 'fixed_adams',
+    }
     def __init__(
         self,
         drift,
@@ -82,11 +88,30 @@ class ode:
         num_steps,
         atol,
         rtol,
+        shift=1.0,
     ):
-        assert t0 < t1, "ODE sampler has to be in forward time"
+        if t0 == t1:
+            raise ValueError("ODE integration requires distinct endpoints")
 
         self.drift = drift
-        self.t = th.linspace(t0, t1, num_steps)
+        # torchdiffeq integrates over consecutive pairs, including both endpoints.
+        grid_points = num_steps + 1 if sampler_type in self.fixed_grid_methods else num_steps
+        if grid_points < 2:
+            raise ValueError("ODE integration requires at least two time points")
+        if not math.isfinite(shift) or shift <= 0:
+            raise ValueError("ODE time shift must be finite and positive")
+        if shift == 1.0:
+            self.t = th.linspace(t0, t1, grid_points)
+        else:
+            # Warp sigma (the noise fraction) in FP64 before forming the FP32
+            # solver grid. Reverse integration traverses the same nodes backwards.
+            sigma = 1 - th.arange(grid_points, dtype=th.float64) / (grid_points - 1)
+            times = 1 - shift * sigma / (1 + (shift - 1) * sigma)
+            lo, hi = sorted((t0, t1))
+            times = (lo + (hi - lo) * times).float()
+            if not th.all(times[1:] > times[:-1]):
+                raise ValueError("ODE time shift produced collapsed time points")
+            self.t = times if t0 < t1 else times.flip(0)
         self.atol = atol
         self.rtol = rtol
         self.sampler_type = sampler_type
@@ -95,7 +120,7 @@ class ode:
         
         device = x[0].device if isinstance(x, tuple) else x.device
         def _fn(t, x):
-            t = th.ones(x[0].size(0)).to(device) * t if isinstance(x, tuple) else th.ones(x.size(0)).to(device) * t
+            t = t.expand(x[0].size(0) if isinstance(x, tuple) else x.size(0))
             model_output = self.drift(x, t, model, **model_kwargs)
             return model_output
 

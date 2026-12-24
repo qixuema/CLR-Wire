@@ -55,7 +55,7 @@ def load_wireframe_vae(args: Any, model_type: str, device: torch.device):
         use_latent_pos_emb=args.model.use_latent_pos_emb,
     )
     checkpoint_path = f"{args.model.checkpoint_folder}/{args.model.checkpoint_file_name}"
-    ckpt = torch.load(checkpoint_path)
+    ckpt = torch.load(checkpoint_path, map_location='cpu')
     model.load_state_dict(ckpt, strict=strict)
     model = model.to(device)
     model.eval()
@@ -92,34 +92,28 @@ def load_curve_vae(args: Any, model_type: str, device: torch.device):
         sample_points_num=args.model.sample_points_num,
     )
     checkpoint_path = f"{args.model.checkpoint_folder}/{args.model.checkpoint_file_name}"
-    ckpt = torch.load(checkpoint_path)
+    ckpt = torch.load(checkpoint_path, map_location='cpu')
     model.load_state_dict(ckpt, strict=strict)
     model = model.to(device)
     model.eval()
     return model
 
 
-def load_flow(args: Any, device: torch.device):
+def load_flow(args: Any, device: torch.device, checkpoint_path=None):
     """
     Load the Flow Matching model.
     """
 
-    model = DiT(
-        in_channels=args.model.in_channels,
-        latent_num=args.model.latent_num,
-        hidden_size=args.model.hidden_size,
-        num_heads=args.model.num_heads,
-        depth=args.model.depth,
-        mlp_ratio=args.model.mlp_ratio,
-        condition_on_points=args.model.condition_on_points,
-        condition_on_img=args.model.condition_on_img,
-    )
-    
-    checkpoint_path = f"{args.model.checkpoint_folder}/{args.model.checkpoint_file_name}"
-    ckpt = torch.load(checkpoint_path)
-    model.load_state_dict(ckpt)
-    model = model.to(device)
-    model.eval()    
-    
-    return model
-    
+    model = DiT.from_config(args.model)
+    if checkpoint_path is None:
+        checkpoint_path = f"{args.model.checkpoint_folder}/{args.model.checkpoint_file_name}"
+    ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=True,
+                      mmap=args.model.condition_on_points)
+    if args.model.condition_on_points and 'ema' in ckpt:
+        # Match validation and avoid reading the optimizer pages of training checkpoints.
+        state = {key.removeprefix('ema_model.'): value for key, value in ckpt['ema'].items()
+                 if key.startswith('ema_model.')}
+    else:
+        state = ckpt.get('model', ckpt)
+    model.load_state_dict(state)
+    return model.to(device).eval()

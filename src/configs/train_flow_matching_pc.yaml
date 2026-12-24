@@ -1,0 +1,78 @@
+resume_training: false
+from_start: false
+
+epochs: 100
+batch_size: 32
+lr: 0.0001
+
+num_workers: 16
+grad_accum_every: 1
+max_grad_norm: 1.
+num_gpus: 8
+
+val_every_epoch: 2
+save_every_epoch: 1
+log_every_step: 20
+
+use_wandb_tracking: false
+wandb_project_name: flow_matching_pc
+wandb_run_name: vecset_online
+
+DATA:
+    gen_path: outputs/flow_pc
+    # Sample fresh XYZ + normals on every draw, including repeated epochs.
+    train_file_list: data/train.json
+    train_mesh_dir: data/meshes
+    val_file_list: null
+
+    replication: 1
+    point_num: 4096
+    augment: true
+    use_partial_pc: false
+    pc_noise_level: 0.01
+
+MODEL:
+    in_channels: 16
+    hidden_size: 1024
+    # Depth counts one stream's 4 early blocks plus the 20 shared joint blocks.
+    depth: 24
+    num_early_layers: 4
+    num_heads: 16
+    mlp_ratio: 3.0
+    # Predict the 16 velocity channels.
+    learn_sigma: false
+
+    latent_num: 64
+
+    condition_on_points: true
+    condition_on_img: false
+
+    point_encoder_type: vecset
+    cond_drop_prob: 0.1
+    POINT_ENCODER:
+        num_latents: 512
+        dim: 512
+        heads: 8
+        # The point early blocks handle self-attention after VecSet tokenization.
+        self_depth: 0
+        cross_depth: 1
+        use_normals: true
+        query_mode: fps
+
+    # The released 768-wide, 12-layer SiT is incompatible with this backbone.
+    init_from: null
+
+    checkpoint_folder: checkpoints/checkpoints_flow_matching_pc
+    checkpoint_file_name: model.pt
+
+# frozen encoders used to build the training target online
+CURVE_VAE_CONFIG: src/configs/train_curve_vae.yaml
+WIREFRAME_VAE_CONFIG: src/configs/train_wireframe_vae.yaml
+
+SAMPLING:
+    mode: ODE
+    sampling_method: euler
+    num_sampling_steps: 32
+    batch_size: 1
+    iter_num: 1
+    cfg_scale: 2.0
