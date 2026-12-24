@@ -62,6 +62,10 @@ To sample the wireframe, download the checkpoint from [google drive](https://dri
 
 ### Point-conditioned sampling
 
+Download the [point-conditioned checkpoint](https://drive.google.com/file/d/1rPVIfdCJguZ0NStXqPiKfUCQYZI58Snl/view) and extract it in the repository root.
+
+      python sample.py --flow_config checkpoints/pc_cond/flow.yaml --point-cloud path/to/cloud.npy
+
 The point encoder runs once per input. Each run saves its input as `condition.npy`
 under `outputs/flow_pc/`. If a prediction fails the shared-vertex variance check
 (threshold 0.001 per axis) or produces no curves, the sampler draws fresh Flow
